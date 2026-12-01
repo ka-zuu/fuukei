@@ -7,7 +7,7 @@ import { Playlist } from './playlist.js';
 import { Viewer } from './viewer.js';
 import { WakeGuard } from './wakelock.js';
 import * as fullscreen from './fullscreen.js';
-import { clearAll, usage } from './cache.js';
+import { clearAll, usage, saveLastShown, loadLastShown } from './cache.js';
 import { SOUNDS } from './audio/sounds.js';
 import { AudioEngine } from './audio/engine.js';
 
@@ -51,9 +51,39 @@ function boot() {
   armAudioUnlock();
 
   playlist.configure(settings);
-  status('風景を読み込んでいます…');
-  advance(1);
+  const last = loadLastShown();
+  if (last && last.signature === playlist.signature) {
+    restoreLast(last.item);
+  } else {
+    status('風景を読み込んでいます…');
+    advance(1);
+  }
   markActivity();
+  if (settings.wakeAlways) applyWakeLock();
+}
+
+/**
+ * 前回表示していた画像を、検索 API を待たずに先に出す。画像は Service Worker の
+ * キャッシュから返るので速い。読み込めなければ通常の取得にフォールバックする。
+ */
+async function restoreLast(item) {
+  advancing = true;
+  let restored = false;
+  try {
+    await viewer.show(item, { kenburns: settings.kenburns, duration: settings.interval });
+    playlist.restore(item);
+    showCredit(item);
+    restored = true;
+  } catch { /* キャッシュから消えている・オフライン等 */ }
+  finally {
+    advancing = false;
+  }
+  if (restored) {
+    if (playing) scheduleNext();
+  } else {
+    status('風景を読み込んでいます…');
+    advance(1);
+  }
 }
 
 /* ---------------- 設定 UI ---------------- */
@@ -187,6 +217,7 @@ function syncControls() {
   });
   $('credit').hidden = !settings.credit || !playlist.current;
   $('btn-info').setAttribute('aria-pressed', String(settings.credit));
+  $('btn-wake').setAttribute('aria-pressed', String(settings.wakeAlways));
   $('btn-play').textContent = playing ? '⏸' : '▶';
 
   const masterPct = Math.round(settings.audio.master * 100);
@@ -281,6 +312,7 @@ async function advance(dir = 1) {
       try {
         await viewer.show(item, { kenburns: settings.kenburns, duration: settings.interval });
         showCredit(item);
+        saveLastShown(item, playlist.signature);
         shown = true;
         break;
       } catch {
@@ -334,6 +366,7 @@ function bindEvents() {
   $('btn-prev').addEventListener('click', () => advance(-1));
   $('btn-play').addEventListener('click', () => setPlaying(!playing));
   $('btn-full').addEventListener('click', toggleFullscreen);
+  $('btn-wake').addEventListener('click', toggleWakeAlways);
   $('btn-info').addEventListener('click', () => {
     settings.credit = !settings.credit;
     store.save(settings);
@@ -424,6 +457,7 @@ function bindEvents() {
     playlist.configure(settings);
     if (audio.running || audio.blocked) audio.apply(settings.audio);
     advance(1);
+    applyWakeLock();
     status('設定を初期化しました');
   });
 
@@ -481,6 +515,7 @@ function onKeyDown(e) {
   else if (key === 's') togglePanel($('panel').hidden);
   else if (key === 'i') $('btn-info').click();
   else if (key === 'm') toggleMute();
+  else if (key === 'w') toggleWakeAlways();
   else if (e.key === 'Escape') togglePanel(false);
 }
 
@@ -512,14 +547,24 @@ async function toggleFullscreen() {
   }
 }
 
+/** スリープ抑制は、右上トグルがオンのとき、または「全画面中は抑制」設定で全画面のときに保持する。 */
 async function applyWakeLock() {
-  const shouldHold = settings.wakeLock && fullscreen.isFullscreen();
+  const shouldHold = settings.wakeAlways || (settings.wakeLock && fullscreen.isFullscreen());
   if (shouldHold) {
+    if (wake.active) return;
     const method = await wake.enable();
     if (method === 'none') status('この環境ではスリープ抑制を利用できません', 'error');
   } else {
     await wake.disable();
   }
+}
+
+async function toggleWakeAlways() {
+  settings.wakeAlways = !settings.wakeAlways;
+  store.save(settings);
+  syncControls();
+  status(settings.wakeAlways ? 'スリープ抑制をオンにしました' : 'スリープ抑制をオフにしました');
+  await applyWakeLock();
 }
 
 /* ---------------- 表示補助 ---------------- */

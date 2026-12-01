@@ -99,6 +99,17 @@ export class Playlist {
     return item;
   }
 
+  /**
+   * 起動時に前回表示した画像を履歴の先頭として復元し、続きのキューを裏で準備する。
+   * 画像の表示自体は呼び出し側（Viewer）の責務。
+   */
+  restore(item) {
+    this.history.push(item);
+    this.pos = this.history.length - 1;
+    this.seen.add(item.id);
+    this.fill().catch(() => {});
+  }
+
   prev() {
     if (!this.canGoBack) return null;
     this.pos -= 1;

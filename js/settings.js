@@ -16,7 +16,8 @@ export const DEFAULTS = {
   clock: false,
   clockPosition: 'center',   // center | top-left | top-right | bottom-left | bottom-right
   credit: true,
-  wakeLock: true,
+  wakeLock: true,         // 全画面中はスリープを抑制
+  wakeAlways: false,      // 右上トグル: 全画面でなくても常にスリープを抑制
   allowPortrait: false,
   quality: 'auto',        // auto | 1600 | 2560 | 3840
   hqOnly: true,
