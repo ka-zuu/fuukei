@@ -25,8 +25,11 @@ html, body {
 }
 
 body.idle { cursor: none; }
-body.idle #topbar,
 body.idle #credit { opacity: 0; pointer-events: none; }
+/* topbar はボタン単位で隠す。スリープ抑制がオンの間だけ、アイドル中も表示を残す */
+body.idle #topbar { pointer-events: none; }
+body.idle #topbar > * { opacity: 0; }
+body.idle #topbar > #btn-wake[aria-pressed="true"] { opacity: 1; pointer-events: auto; }
 
 /* ---------- stage ---------- */
 
@@ -183,8 +186,8 @@ body.idle #vignette { opacity: .35; }
   gap: 8px;
   padding: calc(env(safe-area-inset-top, 0px) + 14px) 18px 14px;
   z-index: 30;
-  transition: opacity var(--ui-fade) ease;
 }
+#topbar > .transport { transition: opacity var(--ui-fade) ease; }
 #topbar .spacer { flex: 1; }
 .transport { display: flex; gap: 6px; }
 #btn-prev, #btn-next { font-size: 1.7rem; padding-bottom: 4px; }
@@ -202,7 +205,7 @@ body.idle #vignette { opacity: .35; }
   font-size: 1.15rem;
   line-height: 1;
   cursor: pointer;
-  transition: background 160ms ease, transform 160ms ease, border-color 160ms ease;
+  transition: background 160ms ease, transform 160ms ease, border-color 160ms ease, opacity var(--ui-fade) ease;
 }
 .icon-btn:hover { background: rgba(40, 48, 62, .8); border-color: rgba(255,255,255,.28); }
 .icon-btn:active { transform: scale(.94); }
