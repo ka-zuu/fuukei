@@ -1,8 +1,11 @@
 // Service Worker: アプリシェルのオフライン化と、画像の上限つきキャッシュ。
 
-const VERSION = 'v4';
+const VERSION = 'v5';
 const APP_CACHE = `fuukei-app-${VERSION}`;
-const IMG_CACHE = `fuukei-img-${VERSION}`;
+// 画像キャッシュはアプリの VERSION と切り離す。アプリ更新のたびに消すと、
+// 更新直後の起動で前回画像を即表示できなくなるため。形式を変えるときだけ上げる
+// （js/cache.js の IMG_CACHE_NAME も同じ値に）。
+const IMG_CACHE = 'fuukei-img-v4';
 const IMG_MAX_ENTRIES = 120;
 
 const APP_SHELL = [

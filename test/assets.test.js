@@ -25,13 +25,6 @@ function extractConst(source, name) {
   return m[1];
 }
 
-/** 拡張子で始まり "文字通り" 展開できるテンプレートリテラル(${VERSION}等)を含む定数も拾う。 */
-function extractTemplateConst(source, name) {
-  const m = source.match(new RegExp(`const ${name} = \`([^\`]+)\``));
-  assert.ok(m, `${name} の宣言が見つからない`);
-  return m[1];
-}
-
 function listFiles(dir, filterExt) {
   const abs = path.join(ROOT, dir);
   if (!fs.existsSync(abs)) return [];
@@ -63,13 +56,12 @@ describe('sw.js の APP_SHELL', () => {
 
 describe('画像キャッシュ名の同期', () => {
   test('cache.js の IMG_CACHE_NAME と sw.js の IMG_CACHE が一致する', () => {
-    const version = extractConst(swSource, 'VERSION');
-    const swImgCache = extractTemplateConst(swSource, 'IMG_CACHE').replace('${VERSION}', version);
+    const swImgCache = extractConst(swSource, 'IMG_CACHE');
     const clientImgCache = extractConst(cacheSource, 'IMG_CACHE_NAME');
     assert.equal(
       clientImgCache,
       swImgCache,
-      'js/cache.js の IMG_CACHE_NAME を sw.js の VERSION 変更に合わせて更新し忘れています'
+      'js/cache.js の IMG_CACHE_NAME と sw.js の IMG_CACHE がずれています'
     );
   });
 });

@@ -122,6 +122,37 @@ describe('next / prev / current / canGoBack（シード済みbufferに対して�
   });
 });
 
+describe('restore', () => {
+  test('履歴の末尾に復元し、current になり、seen に入る', () => {
+    const p = new Playlist();
+    p.configure(baseSettings());
+    p.fill = async () => {}; // 実 fetch を避ける
+    const item = seedItem('last');
+    p.restore(item);
+    assert.equal(p.current, item);
+    assert.equal(p.pos, 0);
+    assert.equal(p.history.length, 1);
+    assert.ok(p.seen.has(item.id));
+  });
+
+  test('続きのキュー補充（fill）を裏で開始する', () => {
+    const p = new Playlist();
+    p.configure(baseSettings());
+    let called = 0;
+    p.fill = async () => { called += 1; };
+    p.restore(seedItem('last'));
+    assert.equal(called, 1);
+  });
+
+  test('fill が失敗しても例外を投げない', async () => {
+    const p = new Playlist();
+    p.configure(baseSettings());
+    p.fill = async () => { throw new Error('offline'); };
+    p.restore(seedItem('last'));
+    await new Promise((r) => setImmediate(r));
+  });
+});
+
 describe('drop', () => {
   test('該当 item を履歴から取り除き、posをクランプする', async () => {
     const p = new Playlist();

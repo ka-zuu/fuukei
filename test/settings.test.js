@@ -147,6 +147,23 @@ describe('save / load のラウンドトリップ', () => {
   });
 });
 
+describe('wakeAlways', () => {
+  test('既定値は false', () => {
+    assert.equal(DEFAULTS.wakeAlways, false);
+    assert.equal(load().wakeAlways, false);
+  });
+
+  test('旧バージョンの保存値（キー無し）でも false になる', () => {
+    localStorage.setItem(KEY, JSON.stringify({ category: 'sea' }));
+    assert.equal(load().wakeAlways, false);
+  });
+
+  test('保存した true が復元される', () => {
+    save({ ...DEFAULTS, wakeAlways: true });
+    assert.equal(load().wakeAlways, true);
+  });
+});
+
 describe('reset', () => {
   test('ストレージを消して DEFAULTS を返す', () => {
     save({ ...DEFAULTS, category: 'city' });
