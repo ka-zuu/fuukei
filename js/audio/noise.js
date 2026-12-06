@@ -7,6 +7,20 @@ export function fillWhite(out, rng = Math.random) {
 }
 
 /**
+ * フィルタ済みノイズ（ピンク・ブラウン）の末尾と先頭の段差を消すため、
+ * 末尾の余剰区間と先頭を等パワーでクロスフェードしてシームレスループ化する。
+ */
+function smoothLoopBoundary(out, tail) {
+  const fade = tail.length;
+  for (let i = 0; i < fade; i++) {
+    const t = i / fade;
+    const wIn = Math.sin(t * Math.PI * 0.5);
+    const wOut = Math.cos(t * Math.PI * 0.5);
+    out[i] = out[i] * wIn + tail[i] * wOut;
+  }
+}
+
+/**
  * Paul Kellet の近似フィルタでピンクノイズを生成する（-1〜1 目安に正規化）。
  * バッファ充填時に一度だけ計算するので、再生時のコストはゼロ。
  * 雨・風・波のように「耳に柔らかい」ノイズが欲しい場面の基本形。
@@ -19,7 +33,7 @@ export function fillPink(out, rng = Math.random) {
   let b4 = 0;
   let b5 = 0;
   let b6 = 0;
-  for (let i = 0; i < out.length; i++) {
+  const step = () => {
     const w = rng() * 2 - 1;
     b0 = 0.99886 * b0 + w * 0.0555179;
     b1 = 0.99332 * b1 + w * 0.0750759;
@@ -27,8 +41,16 @@ export function fillPink(out, rng = Math.random) {
     b3 = 0.86650 * b3 + w * 0.3104856;
     b4 = 0.55000 * b4 + w * 0.5329522;
     b5 = -0.7616 * b5 - w * 0.0168980;
-    out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
+    const v = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
     b6 = w * 0.115926;
+    return v;
+  };
+  for (let i = 0; i < out.length; i++) out[i] = step();
+  const fade = Math.min(2048, Math.floor(out.length * 0.05));
+  if (fade > 8) {
+    const tail = new Float32Array(fade);
+    for (let i = 0; i < fade; i++) tail[i] = step();
+    smoothLoopBoundary(out, tail);
   }
 }
 
@@ -38,10 +60,17 @@ export function fillPink(out, rng = Math.random) {
  */
 export function fillBrown(out, rng = Math.random) {
   let last = 0;
-  for (let i = 0; i < out.length; i++) {
+  const step = () => {
     const w = rng() * 2 - 1;
     last = (last + w * 0.02) * 0.998;
-    out[i] = last * 3.5; // 積分で小さくなる分を持ち上げて他のノイズと音量を揃える
+    return last * 3.5; // 積分で小さくなる分を持ち上げて他のノイズと音量を揃える
+  };
+  for (let i = 0; i < out.length; i++) out[i] = step();
+  const fade = Math.min(2048, Math.floor(out.length * 0.05));
+  if (fade > 8) {
+    const tail = new Float32Array(fade);
+    for (let i = 0; i < fade; i++) tail[i] = step();
+    smoothLoopBoundary(out, tail);
   }
 }
 

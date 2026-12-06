@@ -1,18 +1,23 @@
-// 音源レジストリ。各エントリは { id, name, emoji, kind, create(ctx, shared) } の形。
+// 音源レジストリ。各エントリは { id, name, emoji, kind, assets, create(ctx, shared) } の形。
 //
-// create(ctx, shared) は { output, start(at), stop(at), dispose() } を返す:
-//   output    … 接続済みの AudioNode（呼び出し側がレイヤー用 GainNode に繋ぐ）
-//   start(at) … ctx.currentTime 基準の時刻 at にノードを開始する
-//   stop(at)  … 時刻 at 以降にノードの停止を予約する。呼び出し自体はフェードアウト
-//               開始と同時（即座）に行い、at にフェード完了時刻を渡す想定。
-//               パチパチ・泡などのスケジューラ登録はここで即座に解除する
-//   dispose() … 内部ノードを全て disconnect する（stop の完了後、GC 前に一度だけ）
+// create(ctx, shared) は { output, reverbSend?, start(at), stop(at), dispose() } を返す:
+//   output      … 接続済みの AudioNode（呼び出し側がレイヤー用 GainNode に繋ぐ）
+//   reverbSend  … 任意の共有リバーブ送り用 AudioNode（エンジンが個別音量と連動して接続）
+//   start(at)   … ctx.currentTime 基準の時刻 at にノードを開始する
+//   stop(at)    … 時刻 at 以降にノードの停止を予約する（スケジューラ登録は即座に解除）
+//   dispose()   … 内部ノードを全て disconnect する（stop の完了後、GC 前に一度だけ）
 //
-// shared = { buffers: { white, pink, brown } (AudioBuffer), scheduler (scheduler.js の createScheduler) }
+// shared = {
+//   buffers: { white, pink, brown }, // フォールバック合成用ノイズバッファ
+//   scheduler,                       // scheduler.js の createScheduler
+//   samples?: { bed, oneshots }      // loader.js で取得済みの CC0 実録音 AudioBuffer
+// }
 //
-// kind は v1 では 'synth' のみ。将来ファイル/Openverse 音声など 'sample' 音源を
-// 追加する場合も同じ create(ctx, shared) 契約で差し込める想定（サンプル音源は
-// 追加で credit: { author, license, licenseUrl, sourceUrl } を持たせる）。
+// kind は 'hybrid'（CC0 実録音＋Web Audio 動的加工・空間配置。オフライン未キャッシュ時は
+// 内部の合成フォールバックへ自動切替）。
+
+import { createCrossfadeLooper } from './looper.js';
+import { createOneShotPlayer } from './oneshot.js';
 
 const DUAL_RATES = [1, 0.7862915]; // 無理数的な比。2本の比率が単純比にならないようにする
 
@@ -34,29 +39,19 @@ const MONO_FOLD_MAKEUP = 2;
  * ステレオ信号を 1ch（(L+R)/2）に畳む GainNode。
  *
  * 定位させたい音は必ずこれを通してから StereoPannerNode に入れること。
- * ノイズ源は左右が無相関なので、そのまま StereoPanner に入れると
- * 「左右で別々の波形が違う音量で鳴っている」状態にしかならず、
- * 耳に届く相関が崩れて "どこで鳴ったか" が滲む（実測でも定位が
- * 相関1.0/16dB差 → 相関0.69/13dB差 まで弱くなる）。
- * いったんモノラルに畳めば、パンは本来の等パワー則どおりに効く。
+ * 無相関ステレオのままパンすると左右で別々の波形が鳴るだけになり、定位が滲む。
  */
 function toMono(ctx, makeup = MONO_FOLD_MAKEUP) {
   const g = ctx.createGain();
   g.channelCount = 1;
   g.channelCountMode = 'explicit';
-  g.channelInterpretation = 'speakers'; // 2ch→1ch のダウンミックスで (L+R)/2 になる
+  g.channelInterpretation = 'speakers';
   g.gain.value = makeup;
   return g;
 }
 
-/**
- * 左右のゲインを逆位相でゆっくり揺らすステージ（オートパン）。
- *
- * 無相関ノイズは「広いけれど動かない」ため、ヘッドホンでもステレオだと
- * 気づきにくい。数十秒周期で音像を左右に振ると、動きが手がかりになって
- * 広がりがはっきり感じ取れるようになる。
- */
-function createSwayStage(ctx, { rate = 0.05, depth = 0.3 } = {}) {
+/** 左右のゲインを逆位相でゆっくり揺らすステージ（フォールバック合成用オートパン）。 */
+function createSwayStage(ctx, { rate = 0.05, depth = 0.25 } = {}) {
   const splitter = ctx.createChannelSplitter(2);
   const merger = ctx.createChannelMerger(2);
 
@@ -69,7 +64,7 @@ function createSwayStage(ctx, { rate = 0.05, depth = 0.3 } = {}) {
     const g = ctx.createGain();
     g.gain.value = 1;
     const d = ctx.createGain();
-    d.gain.value = ch === 0 ? depth : -depth; // 左右で逆位相にして「振る」
+    d.gain.value = ch === 0 ? depth : -depth;
     lfo.connect(d).connect(g.gain);
     splitter.connect(g, ch);
     g.connect(merger, 0, ch);
@@ -79,11 +74,7 @@ function createSwayStage(ctx, { rate = 0.05, depth = 0.3 } = {}) {
   return { input: splitter, output: merger, lfo, nodes };
 }
 
-/**
- * 同じノイズバッファを playbackRate 違いで2本ループ再生し、加算する。
- * 単独ループだとバッファ長（数秒）ごとの反復に気づかれるが、無理数的な比の
- * 2本を重ねることでほぼ反復しない合成波形になる（生成コストは追加ゼロ）。
- */
+/** 同じノイズバッファを playbackRate 違いで2本ループ再生し、加算する（フォールバック用）。 */
 function dualLoop(ctx, buffer) {
   const output = ctx.createGain();
   output.gain.value = 1;
@@ -100,20 +91,14 @@ function dualLoop(ctx, buffer) {
   return { output, sources };
 }
 
-/** gain/frequency など AudioParam を、時刻 at から山型に変化させて戻す。 */
+/** gain/frequency など AudioParam を、時刻 at から滑らかに変化させて戻す。 */
 function rampSwell(param, base, peak, at, attack, decay) {
   param.cancelScheduledValues(at);
-  param.setValueAtTime(param.value, at);
+  param.setValueAtTime(Math.max(base, param.value), at);
   param.linearRampToValueAtTime(peak, at + attack);
   param.linearRampToValueAtTime(base, at + attack + decay);
 }
 
-/**
- * 緩やかに変化するパラメータ自動化を、ランダムな周期（数秒〜十数秒）で繰り返す
- * ための軽量スケジューラ。scheduler.js の先読み方式は焚き火のパチパチ等の
- * 短い離散イベント用で、ここでの周期はそれよりずっと遅いため setTimeout の
- * 分解能（数msのジッタ）で十分間に合う。
- */
 function createSwellLoop(ctx, apply, { periodMin, periodMax }, rng = Math.random) {
   let timerId = null;
   let stopped = true;
@@ -132,54 +117,165 @@ function createSwellLoop(ctx, apply, { periodMin, periodMax }, rng = Math.random
   };
 }
 
-/** 焚き火のパチパチ: ノイズを短く切り出し、帯域を絞って指数減衰させ、毎回ランダムな位置に定位させる。 */
+/* ============================================================================
+ * ハイブリッドボイス共通ビルダー（CC0 実録音ベッド ＋ 動的フィルタ ＋ ワンショット）
+ * ============================================================================ */
+
+function createHybridVoice(ctx, shared, {
+  id,
+  bedGain = 1.0,
+  bedLooper = {},
+  bedTone = null,    // { type, frequency, Q?, modRate?, modDepth? }
+  oneshot = null     // { gain, rate, minGap?, initialDelay?, cluster?, playerOpts }
+}) {
+  const output = ctx.createGain();
+  output.gain.value = 1;
+
+  const nodes = [output];
+  const lfos = [];
+  let looper = null;
+  let reverbSend = null;
+  let jobId = null;
+
+  // 1. 実録音ベース層（ランダム区間・等パワークロスフェードでループ感を消す）
+  if (shared.samples?.bed) {
+    looper = createCrossfadeLooper(ctx, shared.samples.bed, bedLooper);
+    const g = ctx.createGain();
+    g.gain.value = bedGain;
+    nodes.push(g);
+
+    if (bedTone) {
+      const filt = ctx.createBiquadFilter();
+      filt.type = bedTone.type || 'lowpass';
+      filt.frequency.value = bedTone.frequency;
+      if (bedTone.Q) filt.Q.value = bedTone.Q;
+      nodes.push(filt);
+
+      if (bedTone.modRate && bedTone.modDepth) {
+        const lfo = ctx.createOscillator();
+        lfo.type = 'sine';
+        lfo.frequency.value = bedTone.modRate;
+        const depth = ctx.createGain();
+        depth.gain.value = bedTone.modDepth;
+        lfo.connect(depth).connect(filt.frequency);
+        lfos.push(lfo);
+        nodes.push(lfo, depth);
+      }
+
+      looper.output.connect(filt).connect(g).connect(output);
+    } else {
+      looper.output.connect(g).connect(output);
+    }
+  }
+
+  // 2. 実録音ワンショット層（ステレオ定位＋距離感フィルタ＋共有リバーブ送り）
+  const shotBuffers = shared.samples?.oneshots || [];
+  let player = null;
+  if (oneshot && shotBuffers.length) {
+    const shotGain = ctx.createGain();
+    shotGain.gain.value = oneshot.gain ?? 0.8;
+    shotGain.connect(output);
+    nodes.push(shotGain);
+
+    reverbSend = ctx.createGain();
+    reverbSend.gain.value = oneshot.reverbLevel ?? 0.7;
+    nodes.push(reverbSend);
+
+    player = createOneShotPlayer(
+      ctx,
+      shotBuffers,
+      { dry: shotGain, reverb: reverbSend },
+      oneshot.playerOpts || {}
+    );
+    jobId = `hybrid:${id}:${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  return {
+    output,
+    reverbSend,
+    start(at) {
+      if (looper) looper.start(at);
+      lfos.forEach((l) => l.start(at));
+      if (player && jobId) {
+        shared.scheduler.addJob(jobId, {
+          rate: oneshot.rate,
+          minGap: oneshot.minGap ?? 0,
+          initialDelay: oneshot.initialDelay ?? null,
+          cluster: oneshot.cluster ?? null,
+          onEvent: (t) => player.trigger(t)
+        });
+      }
+    },
+    stop(at) {
+      if (looper) looper.stop(at);
+      lfos.forEach((l) => safeStop(l, at));
+      if (jobId) shared.scheduler.removeJob(jobId);
+    },
+    dispose() {
+      if (looper) looper.dispose();
+      if (jobId) shared.scheduler.removeJob(jobId);
+      nodes.forEach(disconnectSafe);
+    }
+  };
+}
+
+/** 実録音サンプルが揃っていればハイブリッド、未取得（オフライン等）なら合成フォールバックを返す。 */
+function withHybridFallback(hybridCfg, fallbackFn) {
+  return (ctx, shared) => {
+    const hasSamples = Boolean(shared?.samples?.bed || shared?.samples?.oneshots?.length);
+    if (hasSamples) return createHybridVoice(ctx, shared, hybridCfg);
+    return fallbackFn(ctx, shared);
+  };
+}
+
+/* ============================================================================
+ * フォールバック合成音源（オフライン未キャッシュ時・テスト用）
+ * ============================================================================ */
+
 function scheduleCrackle(ctx, buffer, destination, at, rng = Math.random) {
   const src = ctx.createBufferSource();
   src.buffer = buffer;
-  const dur = 0.02 + rng() * 0.06; // 20〜80ms
+  const dur = 0.008 + rng() * 0.028; // 8〜36ms の鋭いパチパチ
   const offset = rng() * Math.max(buffer.duration - dur - 0.05, 0.1);
 
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
-  bp.frequency.value = 800 + rng() * 3200; // 800〜4000Hz
-  bp.Q.value = 3 + rng() * 4;
+  bp.frequency.value = 1100 + rng() * 3400;
+  bp.Q.value = 2.5 + rng() * 4;
 
   const g = ctx.createGain();
-  const peak = 0.5 + rng() * 0.5;
+  const peak = 0.45 + rng() * 0.55;
   g.gain.setValueAtTime(0, at);
-  g.gain.linearRampToValueAtTime(peak, at + 0.003);
+  g.gain.linearRampToValueAtTime(peak, at + 0.002);
   g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
 
-  // ノイズバッファは左右無相関なので、モノラルに畳んでから定位させる
   const mono = toMono(ctx);
   const pan = ctx.createStereoPanner();
-  pan.pan.value = (rng() * 2 - 1) * 0.9; // 焚き火の周囲でランダムに弾ける
+  pan.pan.value = (rng() * 2 - 1) * 0.9;
 
   src.connect(bp).connect(g).connect(mono).connect(pan).connect(destination);
   src.start(at, offset, dur + 0.02);
-  src.onended = () => {
-    [src, bp, g, mono, pan].forEach(disconnectSafe);
-  };
+  src.onended = () => { [src, bp, g, mono, pan].forEach(disconnectSafe); };
 }
 
-/** 川の泡: 短く急上昇して消える減衰サイン。毎回ランダムな位置に定位させる。 */
 function scheduleBubble(ctx, destination, at, rng = Math.random) {
   const osc = ctx.createOscillator();
   osc.type = 'sine';
-  const startFreq = 400 + rng() * 300;
-  const endFreq = startFreq + 600 + rng() * 800;
-  const dur = 0.01 + rng() * 0.03; // 10〜40ms
+  const startFreq = 450 + rng() * 550;
+  // 自然な気泡の微小ピッチ上昇（+15〜30%）に抑える
+  const endFreq = startFreq * (1.15 + rng() * 0.15);
+  const dur = 0.008 + rng() * 0.018;
   osc.frequency.setValueAtTime(startFreq, at);
   osc.frequency.exponentialRampToValueAtTime(endFreq, at + dur);
 
   const g = ctx.createGain();
-  const peak = 0.15 + rng() * 0.15;
+  const peak = 0.07 + rng() * 0.08;
   g.gain.setValueAtTime(0.0001, at);
-  g.gain.exponentialRampToValueAtTime(peak, at + dur * 0.3);
+  g.gain.exponentialRampToValueAtTime(peak, at + dur * 0.25);
   g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
 
   const pan = ctx.createStereoPanner();
-  pan.pan.value = (rng() * 2 - 1) * 0.7; // 川幅のどこかで弾ける
+  pan.pan.value = (rng() * 2 - 1) * 0.7;
 
   osc.connect(g).connect(pan).connect(destination);
   osc.start(at);
@@ -187,13 +283,10 @@ function scheduleBubble(ctx, destination, at, rng = Math.random) {
   osc.onended = () => { disconnectSafe(osc); disconnectSafe(g); disconnectSafe(pan); };
 }
 
-/* ---------------- 雨 ---------------- */
-
-function createRain(ctx, shared) {
+function createRainSynth(ctx, shared) {
   const output = ctx.createGain();
   output.gain.value = 1;
 
-  // 本体: ピンクノイズ→ハイパス（低域の籠もりを削り雨粒の帯域を残す）
   const body = dualLoop(ctx, shared.buffers.pink);
   const hp = ctx.createBiquadFilter();
   hp.type = 'highpass';
@@ -201,27 +294,23 @@ function createRain(ctx, shared) {
   const bodyGain = ctx.createGain();
   bodyGain.gain.value = 0.9;
 
-  // 雨は左右対称の処理しか通らないので、無相関ノイズの「広さ」はあっても
-  // 音像が動かず、ステレオだと気づきにくい。20〜30秒周期で左右に振る。
-  const sway = createSwayStage(ctx, { rate: 0.035 + Math.random() * 0.02, depth: 0.32 });
+  const sway = createSwayStage(ctx, { rate: 0.03 + Math.random() * 0.02, depth: 0.22 });
   body.output.connect(hp).connect(bodyGain).connect(sway.input);
   sway.output.connect(output);
 
-  // 降りの強弱: ハイパスのカットオフをゆっくり揺らす
   const lfo = ctx.createOscillator();
   lfo.type = 'sine';
-  lfo.frequency.value = 0.06 + Math.random() * 0.09; // 0.06〜0.15Hz
+  lfo.frequency.value = 0.06 + Math.random() * 0.08;
   const lfoDepth = ctx.createGain();
-  lfoDepth.gain.value = 180;
+  lfoDepth.gain.value = 160;
   lfo.connect(lfoDepth).connect(hp.frequency);
 
-  // 細かい飛沫感: 白ノイズを高めのハイパスで薄く重ねる
   const sparkle = dualLoop(ctx, shared.buffers.white);
   const sparkleHp = ctx.createBiquadFilter();
   sparkleHp.type = 'highpass';
-  sparkleHp.frequency.value = 2600;
+  sparkleHp.frequency.value = 2800;
   const sparkleGain = ctx.createGain();
-  sparkleGain.gain.value = 0.18;
+  sparkleGain.gain.value = 0.14;
   sparkle.output.connect(sparkleHp).connect(sparkleGain).connect(output);
 
   const sources = [...body.sources, ...sparkle.sources];
@@ -245,40 +334,35 @@ function createRain(ctx, shared) {
   };
 }
 
-/* ---------------- 焚き火 ---------------- */
-
-function createFire(ctx, shared) {
+function createFireSynth(ctx, shared) {
   const output = ctx.createGain();
   output.gain.value = 1;
 
-  // 胴鳴り: ブラウンノイズ→ローパス
   const body = dualLoop(ctx, shared.buffers.brown);
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.value = 220;
+  lp.frequency.value = 240;
   const bodyGain = ctx.createGain();
-  bodyGain.gain.value = 1.1;
+  bodyGain.gain.value = 1.05;
   body.output.connect(lp).connect(bodyGain).connect(output);
 
-  // パチパチ: 白ノイズの短い切り出しをランダムな間隔（毎秒3〜8回）で発生
   const crackleGain = ctx.createGain();
   crackleGain.gain.value = 0.8;
   crackleGain.connect(output);
   const jobId = 'fire:crackle';
 
-  const sources = [...body.sources];
-
   return {
     output,
     start(at) {
-      sources.forEach((s) => s.start(at));
+      body.sources.forEach((s) => s.start(at));
       shared.scheduler.addJob(jobId, {
-        rate: 3 + Math.random() * 5,
+        rate: 3 + Math.random() * 4,
+        cluster: { prob: 0.45, countMin: 1, countMax: 3, gapMin: 0.03, gapMax: 0.12 },
         onEvent: (t) => scheduleCrackle(ctx, shared.buffers.white, crackleGain, t)
       });
     },
     stop(at) {
-      sources.forEach((s) => safeStop(s, at));
+      body.sources.forEach((s) => safeStop(s, at));
       shared.scheduler.removeJob(jobId);
     },
     dispose() {
@@ -287,13 +371,10 @@ function createFire(ctx, shared) {
   };
 }
 
-/* ---------------- 川 ---------------- */
-
-function createRiver(ctx, shared) {
+function createRiverSynth(ctx, shared) {
   const output = ctx.createGain();
   output.gain.value = 1;
 
-  // 川床のノイズ床。帯域分割フィルタの元信号としてのみ使う（直結はしない）
   const bedBrown = dualLoop(ctx, shared.buffers.brown);
   const bedPink = dualLoop(ctx, shared.buffers.pink);
   const bedGain = ctx.createGain();
@@ -301,15 +382,9 @@ function createRiver(ctx, shared) {
   bedBrown.output.connect(bedGain);
   bedPink.output.connect(bedGain);
 
-  // 左右に振るバンドは、定位が滲まないようモノラルに畳んでから分ける。
-  // 中央のバンドは振らない（パンしない）ので畳まず、無相関ステレオのまま通して
-  // 拡がりを残す。結果として「中央は広いシャー音、左右に共振ピークが立つ」形になる。
   const bedMono = toMono(ctx);
   bedGain.connect(bedMono);
 
-  // 中心周波数が個別にゆっくり動くバンドパスを3本並列にすることで、
-  // 「ただのシャー音」ではなく共振ピークが動く「流れる水」に聞こえる。
-  // 各バンドを左中右に固定配置し、川幅のある流れに聞こえるようにする
   const bandCenters = [650, 1150, 2000];
   const bandPans = [-0.85, 0, 0.85];
   const bands = bandCenters.map((freq, i) => {
@@ -320,8 +395,6 @@ function createRiver(ctx, shared) {
     const g = ctx.createGain();
     g.gain.value = 0.35;
 
-    // 振らないバンドは StereoPanner を通さない（pan=0 は何もしないのと同じで、
-    // 通すと無相関ステレオを畳む必要が出てしまい拡がりだけ失う）。
     let pan = null;
     if (bandPans[i] === 0) {
       bedGain.connect(bp).connect(g).connect(output);
@@ -340,9 +413,8 @@ function createRiver(ctx, shared) {
     return { bp, g, pan, lfo, depth };
   });
 
-  // 泡: 疎らに混ぜることで自然さが増す
   const bubbleGain = ctx.createGain();
-  bubbleGain.gain.value = 0.5;
+  bubbleGain.gain.value = 0.4;
   bubbleGain.connect(output);
   const jobId = 'river:bubble';
 
@@ -355,7 +427,7 @@ function createRiver(ctx, shared) {
       sources.forEach((s) => s.start(at));
       lfos.forEach((l) => l.start(at));
       shared.scheduler.addJob(jobId, {
-        rate: 6 + Math.random() * 6,
+        rate: 5 + Math.random() * 5,
         onEvent: (t) => scheduleBubble(ctx, bubbleGain, t)
       });
     },
@@ -367,30 +439,25 @@ function createRiver(ctx, shared) {
     dispose() {
       [bedBrown.output, bedPink.output, bedGain, bedMono, bubbleGain, output,
         ...bands.flatMap((b) => [b.bp, b.g, b.pan, b.lfo, b.depth])]
-        .filter(Boolean) // 中央バンドは pan を持たない
+        .filter(Boolean)
         .forEach(disconnectSafe);
     }
   };
 }
 
-/* ---------------- 波 ---------------- */
-
-function createWaves(ctx, shared) {
+function createWavesSynth(ctx, shared) {
   const output = ctx.createGain();
-  output.gain.value = 0;
+  // 波間に完全無音にならないよう遠景の潮騒ベースを常に残す
+  output.gain.value = 0.22;
 
   const body = dualLoop(ctx, shared.buffers.pink);
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.value = 700;
-  // 砕ける位置は定位させたいのでモノラルに畳んでからパンする。
-  // それだけだと音像が点になって海が狭く聞こえるので、無相関のままの
-  // 拡がり成分を薄く足して「定位する波 + 広い海」にする。
+  lp.frequency.value = 650;
+
   const mono = toMono(ctx);
   const pan = ctx.createStereoPanner();
   pan.pan.value = 0;
-  // 定位する成分と拡がり成分を混ぜる。2経路は同じ元信号なので（無相関ではなく）
-  // 振幅で足し合わさる。合計が元の音量に揃うよう、実測に合わせた値にしてある。
   const panGain = ctx.createGain();
   panGain.gain.value = 0.6;
   const diffuse = ctx.createGain();
@@ -399,15 +466,13 @@ function createWaves(ctx, shared) {
   lp.connect(mono).connect(pan).connect(panGain).connect(output);
   lp.connect(diffuse).connect(output);
 
-  // 1波ごとのエンベロープ（打ち寄せて引く）。砕けるピークでローパスを開き泡の明るさを出す。
-  // 波ごとに砕ける位置を左右にずらし、寄せては返す幅を感じさせる
   const swell = createSwellLoop(ctx, (at, rng) => {
-    const peakGain = 0.55 + rng() * 0.35;
+    const peakGain = 0.6 + rng() * 0.35;
     const peakFreq = 1300 + rng() * 900;
-    const attack = 1.2 + rng() * 0.6;
-    const decay = 2.4 + rng() * 1.6;
-    rampSwell(output.gain, 0, peakGain, at, attack, decay);
-    rampSwell(lp.frequency, 700, peakFreq, at, attack, decay);
+    const attack = 1.4 + rng() * 0.8;
+    const decay = 2.8 + rng() * 1.8;
+    rampSwell(output.gain, 0.22, peakGain, at, attack, decay);
+    rampSwell(lp.frequency, 650, peakFreq, at, attack, decay);
     pan.pan.cancelScheduledValues(at);
     pan.pan.setValueAtTime(pan.pan.value, at);
     pan.pan.linearRampToValueAtTime((rng() * 2 - 1) * 0.75, at + attack);
@@ -429,25 +494,19 @@ function createWaves(ctx, shared) {
   };
 }
 
-/* ---------------- 風 ---------------- */
-
-function createWind(ctx, shared) {
+function createWindSynth(ctx, shared) {
   const output = ctx.createGain();
-  output.gain.value = 0;
+  output.gain.value = 0.18;
 
   const body = dualLoop(ctx, shared.buffers.pink);
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
   bp.frequency.value = 500;
-  bp.Q.value = 1.4;
-  // 吹き抜けていく突風は定位させたいのでモノラルに畳んでからパンする。
-  // 拡がり成分を薄く残して、風が吹いている「場」の広さも保つ。
+  bp.Q.value = 1.3;
+
   const mono = toMono(ctx);
   const pan = ctx.createStereoPanner();
   pan.pan.value = 0;
-  // 風は「吹き抜ける動き」と同じくらい「その場の広さ」も大事なので、
-  // 拡がり成分をやや厚めにして定位成分と混ぜる。2経路は同じ元信号なので
-  // 振幅で足し合わさる点に注意（合計が元の音量に揃うよう実測で決めた値）。
   const panGain = ctx.createGain();
   panGain.gain.value = 0.55;
   const diffuse = ctx.createGain();
@@ -456,24 +515,21 @@ function createWind(ctx, shared) {
   bp.connect(mono).connect(pan).connect(panGain).connect(output);
   bp.connect(diffuse).connect(output);
 
-  // 中心周波数をゆっくりしたランダムウォークで動かす（吹き抜ける感じ）。
-  // 定位も同じ周期でランダムウォークさせ、左右を吹き抜けていく感じを足す
   const wander = createSwellLoop(ctx, (at, rng) => {
-    const target = 220 + rng() * 900;
-    const dur = 2.5 + rng() * 2;
+    const target = 240 + rng() * 820;
+    const dur = 2.8 + rng() * 2.2;
     bp.frequency.cancelScheduledValues(at);
     bp.frequency.setValueAtTime(bp.frequency.value, at);
     bp.frequency.linearRampToValueAtTime(target, at + dur);
     pan.pan.cancelScheduledValues(at);
     pan.pan.setValueAtTime(pan.pan.value, at);
-    pan.pan.linearRampToValueAtTime((rng() * 2 - 1) * 0.9, at + dur);
-  }, { periodMin: 2.5, periodMax: 5 });
+    pan.pan.linearRampToValueAtTime((rng() * 2 - 1) * 0.85, at + dur);
+  }, { periodMin: 3, periodMax: 5.5 });
 
-  // 突風のエンベロープ
   const gust = createSwellLoop(ctx, (at, rng) => {
-    const peak = 0.3 + rng() * 0.5;
-    rampSwell(output.gain, 0, peak, at, 0.8 + rng() * 0.6, 1.6 + rng() * 1.2);
-  }, { periodMin: 4, periodMax: 9 });
+    const peak = 0.35 + rng() * 0.45;
+    rampSwell(output.gain, 0.18, peak, at, 1.0 + rng() * 0.8, 2.0 + rng() * 1.4);
+  }, { periodMin: 5, periodMax: 10 });
 
   return {
     output,
@@ -493,14 +549,446 @@ function createWind(ctx, shared) {
   };
 }
 
+/** 森の鳥・夜の虫・遠い雷鳴・街の気配の軽量オフラインフォールバック。 */
+function createBirdsSynth(ctx, shared) {
+  const output = ctx.createGain();
+  output.gain.value = 1;
+  const jobId = 'birds:chirp';
+
+  function scheduleChirp(at, rng = Math.random) {
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    const f0 = 2400 + rng() * 1600;
+    const dur = 0.08 + rng() * 0.12;
+    osc.frequency.setValueAtTime(f0, at);
+    osc.frequency.exponentialRampToValueAtTime(f0 * (0.82 + rng() * 0.38), at + dur);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(0.08 + rng() * 0.06, at + dur * 0.3);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = (rng() * 2 - 1) * 0.85;
+
+    osc.connect(g).connect(pan).connect(output);
+    osc.start(at);
+    osc.stop(at + dur + 0.02);
+    osc.onended = () => { [osc, g, pan].forEach(disconnectSafe); };
+  }
+
+  return {
+    output,
+    start() {
+      shared.scheduler.addJob(jobId, {
+        rate: 0.35,
+        minGap: 1.5,
+        initialDelay: 0.8,
+        cluster: { prob: 0.65, countMin: 1, countMax: 3, gapMin: 0.12, gapMax: 0.28 },
+        onEvent: (t) => scheduleChirp(t)
+      });
+    },
+    stop() { shared.scheduler.removeJob(jobId); },
+    dispose() { shared.scheduler.removeJob(jobId); disconnectSafe(output); }
+  };
+}
+
+function createInsectsSynth(ctx, shared) {
+  const output = ctx.createGain();
+  output.gain.value = 1;
+
+  const body = dualLoop(ctx, shared.buffers.white);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.value = 4200;
+  bp.Q.value = 10;
+
+  const amp = ctx.createGain();
+  amp.gain.value = 0.12;
+  const trem = ctx.createOscillator();
+  trem.type = 'sine';
+  trem.frequency.value = 18;
+  const tremDepth = ctx.createGain();
+  tremDepth.gain.value = 0.09;
+  trem.connect(tremDepth).connect(amp.gain);
+
+  const sway = createSwayStage(ctx, { rate: 0.04, depth: 0.3 });
+  body.output.connect(bp).connect(amp).connect(sway.input);
+  sway.output.connect(output);
+
+  return {
+    output,
+    start(at) {
+      body.sources.forEach((s) => s.start(at));
+      trem.start(at);
+      sway.lfo.start(at);
+    },
+    stop(at) {
+      body.sources.forEach((s) => safeStop(s, at));
+      safeStop(trem, at);
+      safeStop(sway.lfo, at);
+    },
+    dispose() {
+      [body.output, bp, amp, trem, tremDepth, output, ...sway.nodes].forEach(disconnectSafe);
+    }
+  };
+}
+
+function createThunderSynth(ctx, shared) {
+  const output = ctx.createGain();
+  output.gain.value = 1;
+  const reverbSend = ctx.createGain();
+  reverbSend.gain.value = 0.85;
+  const jobId = 'thunder:roll';
+
+  function scheduleRumble(at, rng = Math.random) {
+    const src = ctx.createBufferSource();
+    src.buffer = shared.buffers.brown;
+    src.loop = true;
+    const dur = 3.5 + rng() * 3.0;
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(160 + rng() * 90, at);
+    lp.frequency.exponentialRampToValueAtTime(55, at + dur);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.linearRampToValueAtTime(0.75 + rng() * 0.25, at + 0.35);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+
+    const mono = toMono(ctx);
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = (rng() * 2 - 1) * 0.7;
+
+    src.connect(lp).connect(g).connect(mono).connect(pan);
+    pan.connect(output);
+    pan.connect(reverbSend);
+    src.start(at);
+    src.stop(at + dur + 0.05);
+    src.onended = () => { [src, lp, g, mono, pan].forEach(disconnectSafe); };
+  }
+
+  return {
+    output,
+    reverbSend,
+    start() {
+      shared.scheduler.addJob(jobId, {
+        rate: 1 / 26,
+        minGap: 14,
+        initialDelay: 2.0,
+        onEvent: (t) => scheduleRumble(t)
+      });
+    },
+    stop() { shared.scheduler.removeJob(jobId); },
+    dispose() { shared.scheduler.removeJob(jobId); disconnectSafe(output); disconnectSafe(reverbSend); }
+  };
+}
+
+function createCitySynth(ctx, shared) {
+  const output = ctx.createGain();
+  output.gain.value = 1;
+
+  const body = dualLoop(ctx, shared.buffers.brown);
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = 340;
+  const g = ctx.createGain();
+  g.gain.value = 0.7;
+
+  const sway = createSwayStage(ctx, { rate: 0.025, depth: 0.25 });
+  body.output.connect(lp).connect(g).connect(sway.input);
+  sway.output.connect(output);
+
+  return {
+    output,
+    start(at) {
+      body.sources.forEach((s) => s.start(at));
+      sway.lfo.start(at);
+    },
+    stop(at) {
+      body.sources.forEach((s) => safeStop(s, at));
+      safeStop(sway.lfo, at);
+    },
+    dispose() {
+      [body.output, lp, g, output, ...sway.nodes].forEach(disconnectSafe);
+    }
+  };
+}
+
+/* ============================================================================
+ * 音源レジストリ（既存 5 種＋風景カテゴリ向け追加 4 種）
+ * ============================================================================ */
+
 export const SOUNDS = [
-  { id: 'rain', name: '雨', emoji: '🌧', kind: 'synth', create: createRain },
-  { id: 'fire', name: '焚き火', emoji: '🔥', kind: 'synth', create: createFire },
-  { id: 'river', name: '川', emoji: '🏞', kind: 'synth', create: createRiver },
-  { id: 'waves', name: '波', emoji: '🌊', kind: 'synth', create: createWaves },
-  { id: 'wind', name: '風', emoji: '🍃', kind: 'synth', create: createWind }
+  {
+    id: 'rain',
+    name: '雨',
+    emoji: '🌧',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/rain-bed.m4a',
+      oneshots: [
+        './assets/audio/rain-drop-1.m4a',
+        './assets/audio/rain-drop-2.m4a',
+        './assets/audio/rain-drop-3.m4a',
+        './assets/audio/rain-drop-4.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'rain',
+      bedGain: 0.95,
+      bedLooper: { segMin: 10, segMax: 16, fade: 3.5, rateJitter: 0.012, swapStereo: true },
+      bedTone: { type: 'lowpass', frequency: 9500, modRate: 0.045, modDepth: 1600 },
+      oneshot: {
+        gain: 0.45,
+        reverbLevel: 0.35,
+        rate: 0.65,
+        minGap: 0.5,
+        initialDelay: 1.2,
+        cluster: { prob: 0.3, countMin: 1, countMax: 2, gapMin: 0.18, gapMax: 0.55 },
+        playerOpts: { gainMin: 0.35, gainMax: 0.75, panRange: 0.9, rateJitter: 0.09, reverbMin: 0.1, reverbMax: 0.38 }
+      }
+    }, createRainSynth)
+  },
+  {
+    id: 'fire',
+    name: '焚き火',
+    emoji: '🔥',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/fire-bed.m4a',
+      oneshots: [
+        './assets/audio/fire-crackle-1.m4a',
+        './assets/audio/fire-crackle-2.m4a',
+        './assets/audio/fire-crackle-3.m4a',
+        './assets/audio/fire-crackle-4.m4a',
+        './assets/audio/fire-crackle-5.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'fire',
+      bedGain: 0.95,
+      bedLooper: { segMin: 8, segMax: 13, fade: 3.0, rateJitter: 0.018, swapStereo: true },
+      oneshot: {
+        gain: 0.72,
+        reverbLevel: 0.22,
+        rate: 0.9,
+        minGap: 0.25,
+        initialDelay: 0.7,
+        cluster: { prob: 0.45, countMin: 1, countMax: 3, gapMin: 0.07, gapMax: 0.26 },
+        playerOpts: {
+          gainMin: 0.4, gainMax: 0.95, panRange: 0.85, rateJitter: 0.1,
+          reverbMin: 0.06, reverbMax: 0.25, lpfNear: 15000, lpfFar: 5000
+        }
+      }
+    }, createFireSynth)
+  },
+  {
+    id: 'river',
+    name: '川',
+    emoji: '🏞',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/river-bed.m4a',
+      oneshots: [
+        './assets/audio/river-splash-1.m4a',
+        './assets/audio/river-splash-2.m4a',
+        './assets/audio/river-splash-3.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'river',
+      bedGain: 0.92,
+      bedLooper: { segMin: 10, segMax: 16, fade: 4.0, rateJitter: 0.012, swapStereo: true },
+      oneshot: {
+        gain: 0.42,
+        reverbLevel: 0.3,
+        rate: 0.45,
+        minGap: 1.0,
+        initialDelay: 1.6,
+        playerOpts: { gainMin: 0.35, gainMax: 0.7, panRange: 0.85, rateJitter: 0.07, reverbMin: 0.1, reverbMax: 0.35 }
+      }
+    }, createRiverSynth)
+  },
+  {
+    id: 'waves',
+    name: '波',
+    emoji: '🌊',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/waves-bed.m4a',
+      oneshots: [
+        './assets/audio/waves-crash-1.m4a',
+        './assets/audio/waves-crash-2.m4a',
+        './assets/audio/waves-crash-3.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'waves',
+      bedGain: 0.65,
+      bedLooper: { segMin: 9, segMax: 15, fade: 3.8, rateJitter: 0.015, swapStereo: false },
+      oneshot: {
+        gain: 0.85,
+        reverbLevel: 0.3,
+        rate: 1 / 10,
+        minGap: 6.5,
+        initialDelay: 1.2,
+        playerOpts: {
+          gainMin: 0.65, gainMax: 1.0, panRange: 0.65, panDrift: 0.35,
+          rateJitter: 0.04, reverbMin: 0.12, reverbMax: 0.38, fadeEdge: 0.45
+        }
+      }
+    }, createWavesSynth)
+  },
+  {
+    id: 'wind',
+    name: '風',
+    emoji: '🍃',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/wind-bed.m4a',
+      oneshots: [
+        './assets/audio/wind-gust-1.m4a',
+        './assets/audio/wind-gust-2.m4a',
+        './assets/audio/wind-gust-3.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'wind',
+      bedGain: 0.72,
+      bedLooper: { segMin: 10, segMax: 16, fade: 3.8, rateJitter: 0.015, swapStereo: true },
+      oneshot: {
+        gain: 0.72,
+        reverbLevel: 0.35,
+        rate: 1 / 9,
+        minGap: 5.5,
+        initialDelay: 1.8,
+        playerOpts: {
+          gainMin: 0.55, gainMax: 0.95, panRange: 0.75, panDrift: 0.55,
+          rateJitter: 0.05, reverbMin: 0.15, reverbMax: 0.42, fadeEdge: 0.6
+        }
+      }
+    }, createWindSynth)
+  },
+  {
+    id: 'birds',
+    name: '森の鳥',
+    emoji: '🐦',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/birds-bed.m4a',
+      oneshots: [
+        './assets/audio/birds-chirp-1.m4a',
+        './assets/audio/birds-chirp-2.m4a',
+        './assets/audio/birds-chirp-3.m4a',
+        './assets/audio/birds-chirp-4.m4a',
+        './assets/audio/birds-chirp-5.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'birds',
+      bedGain: 0.45,
+      bedLooper: { segMin: 9, segMax: 14, fade: 3.2, rateJitter: 0, swapStereo: false },
+      oneshot: {
+        gain: 0.78,
+        reverbLevel: 0.52,
+        rate: 0.24,
+        minGap: 2.2,
+        initialDelay: 1.0,
+        cluster: { prob: 0.35, countMin: 1, countMax: 2, gapMin: 0.9, gapMax: 2.2 },
+        playerOpts: {
+          gainMin: 0.45, gainMax: 0.95, panRange: 0.9, rateJitter: 0.03,
+          reverbMin: 0.18, reverbMax: 0.58, lpfNear: 14000, lpfFar: 3200, fadeEdge: 0.08
+        }
+      }
+    }, createBirdsSynth)
+  },
+  {
+    id: 'insects',
+    name: '夜の虫',
+    emoji: '🦗',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/insects-bed.m4a',
+      oneshots: [
+        './assets/audio/insects-solo-1.m4a',
+        './assets/audio/insects-solo-2.m4a',
+        './assets/audio/insects-solo-3.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'insects',
+      bedGain: 0.8,
+      bedLooper: { segMin: 9, segMax: 15, fade: 3.5, rateJitter: 0, swapStereo: true },
+      oneshot: {
+        gain: 0.5,
+        reverbLevel: 0.35,
+        rate: 0.25,
+        minGap: 2.5,
+        initialDelay: 1.8,
+        playerOpts: {
+          gainMin: 0.4, gainMax: 0.85, panRange: 0.9, rateJitter: 0.025,
+          reverbMin: 0.12, reverbMax: 0.42, fadeEdge: 0.1
+        }
+      }
+    }, createInsectsSynth)
+  },
+  {
+    id: 'thunder',
+    name: '遠い雷鳴',
+    emoji: '⛈',
+    kind: 'hybrid',
+    assets: {
+      oneshots: [
+        './assets/audio/thunder-1.m4a',
+        './assets/audio/thunder-2.m4a',
+        './assets/audio/thunder-3.m4a',
+        './assets/audio/thunder-4.m4a'
+      ]
+    },
+    create: withHybridFallback({
+      id: 'thunder',
+      oneshot: {
+        gain: 0.95,
+        reverbLevel: 0.85,
+        rate: 1 / 28,
+        minGap: 14,
+        initialDelay: 2.2,
+        playerOpts: {
+          gainMin: 0.65, gainMax: 1.0, panRange: 0.8, panDrift: 0.25,
+          rateJitter: 0.05, reverbMin: 0.35, reverbMax: 0.8,
+          lpfNear: 8000, lpfFar: 1400, fadeEdge: 0.25
+        }
+      }
+    }, createThunderSynth)
+  },
+  {
+    id: 'city',
+    name: '街の気配',
+    emoji: '🏙',
+    kind: 'hybrid',
+    assets: {
+      bed: './assets/audio/city-bed.m4a'
+    },
+    create: withHybridFallback({
+      id: 'city',
+      bedGain: 0.88,
+      bedLooper: { segMin: 10, segMax: 16, fade: 3.8, rateJitter: 0.01, swapStereo: true },
+      bedTone: { type: 'lowpass', frequency: 6500 }
+    }, createCitySynth)
+  }
 ];
 
 export function getSound(id) {
   return SOUNDS.find((s) => s.id === id) || null;
+}
+
+/** 音源エントリが参照するすべてのアセット URL（bed + oneshots）を返す。 */
+export function getSoundAssetUrls(sound) {
+  if (!sound?.assets) return [];
+  const urls = [];
+  if (sound.assets.bed) urls.push(sound.assets.bed);
+  if (Array.isArray(sound.assets.oneshots)) urls.push(...sound.assets.oneshots);
+  return urls;
 }

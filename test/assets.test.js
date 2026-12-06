@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SOUNDS, getSoundAssetUrls } from '../js/audio/sounds.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -54,7 +55,7 @@ describe('sw.js の APP_SHELL', () => {
   });
 });
 
-describe('画像キャッシュ名の同期', () => {
+describe('キャッシュ名の同期', () => {
   test('cache.js の IMG_CACHE_NAME と sw.js の IMG_CACHE が一致する', () => {
     const swImgCache = extractConst(swSource, 'IMG_CACHE');
     const clientImgCache = extractConst(cacheSource, 'IMG_CACHE_NAME');
@@ -63,6 +64,28 @@ describe('画像キャッシュ名の同期', () => {
       swImgCache,
       'js/cache.js の IMG_CACHE_NAME と sw.js の IMG_CACHE がずれています'
     );
+  });
+
+  test('cache.js の AUDIO_CACHE_NAME と sw.js の AUDIO_CACHE が一致する', () => {
+    const swAudioCache = extractConst(swSource, 'AUDIO_CACHE');
+    const clientAudioCache = extractConst(cacheSource, 'AUDIO_CACHE_NAME');
+    assert.equal(
+      clientAudioCache,
+      swAudioCache,
+      'js/cache.js の AUDIO_CACHE_NAME と sw.js の AUDIO_CACHE がずれています'
+    );
+  });
+});
+
+describe('環境音アセット（assets/audio）', () => {
+  test('SOUNDS が参照するすべての音声ファイルが実在し空でない', () => {
+    const urls = [...new Set(SOUNDS.flatMap((s) => getSoundAssetUrls(s)))];
+    assert.ok(urls.length > 0, 'SOUNDS に音声アセット参照が1件も見つからない');
+    const bad = urls.filter((u) => {
+      const abs = path.join(ROOT, u);
+      return !fs.existsSync(abs) || fs.statSync(abs).size === 0;
+    });
+    assert.deepEqual(bad, [], `不足または空の音声ファイル: ${bad.join(', ')}`);
   });
 });
 

@@ -1,11 +1,12 @@
 // Service Worker: アプリシェルのオフライン化と、画像の上限つきキャッシュ。
 
-const VERSION = 'v5';
+const VERSION = 'v6';
 const APP_CACHE = `fuukei-app-${VERSION}`;
-// 画像キャッシュはアプリの VERSION と切り離す。アプリ更新のたびに消すと、
-// 更新直後の起動で前回画像を即表示できなくなるため。形式を変えるときだけ上げる
-// （js/cache.js の IMG_CACHE_NAME も同じ値に）。
+// 画像・音声キャッシュはアプリの VERSION と切り離す。アプリ更新のたびに消すと、
+// 更新直後の起動で前回画像やダウンロード済み環境音を再取得し直すことになるため。
+// 形式を変えるときだけ上げる（js/cache.js の IMG_CACHE_NAME / AUDIO_CACHE_NAME も同じ値に）。
 const IMG_CACHE = 'fuukei-img-v4';
+const AUDIO_CACHE = 'fuukei-audio-v1';
 const IMG_MAX_ENTRIES = 120;
 
 const APP_SHELL = [
@@ -22,7 +23,11 @@ const APP_SHELL = [
   './js/wakelock.js',
   './js/fullscreen.js',
   './js/audio/engine.js',
+  './js/audio/loader.js',
+  './js/audio/looper.js',
   './js/audio/noise.js',
+  './js/audio/oneshot.js',
+  './js/audio/reverb.js',
   './js/audio/scheduler.js',
   './js/audio/sounds.js',
   './js/audio/width.js',
@@ -54,7 +59,7 @@ self.addEventListener('activate', (event) => {
     const names = await caches.keys();
     await Promise.all(
       names
-        .filter((n) => n.startsWith('fuukei-') && n !== APP_CACHE && n !== IMG_CACHE)
+        .filter((n) => n.startsWith('fuukei-') && n !== APP_CACHE && n !== IMG_CACHE && n !== AUDIO_CACHE)
         .map((n) => caches.delete(n))
     );
     await self.clients.claim();
@@ -80,6 +85,11 @@ self.addEventListener('fetch', (event) => {
 
   if (request.destination === 'image' && IMAGE_HOSTS.includes(url.hostname)) {
     event.respondWith(imageCacheFirst(request));
+    return;
+  }
+
+  if (url.origin === self.location.origin && url.pathname.includes('/assets/audio/')) {
+    event.respondWith(audioCacheFirst(request));
     return;
   }
 
@@ -123,6 +133,18 @@ async function imageCacheFirst(request) {
   if (res && (res.status === 200 || res.status === 0)) {
     await cache.put(request, res.clone());
     trim(cache);
+  }
+  return res;
+}
+
+async function audioCacheFirst(request) {
+  const cache = await caches.open(AUDIO_CACHE);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+
+  const res = await fetch(request);
+  if (res && res.status === 200) {
+    await cache.put(request, res.clone());
   }
   return res;
 }

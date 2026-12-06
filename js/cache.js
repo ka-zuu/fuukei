@@ -1,9 +1,10 @@
 // 検索結果メタデータの IndexedDB キャッシュ。
 // 画像そのものは Service Worker の Cache Storage 側で持つ（sw.js を参照）。
 
-// sw.js の IMG_CACHE と同じ名前を使う。アプリ本体の VERSION とは独立で、
-// 画像キャッシュの形式を変えるときだけ両方まとめて上げる。
+// sw.js の IMG_CACHE / AUDIO_CACHE と同じ名前を使う。アプリ本体の VERSION とは独立で、
+// キャッシュ形式を変えるときだけ両方まとめて上げる。
 export const IMG_CACHE_NAME = 'fuukei-img-v4';
+export const AUDIO_CACHE_NAME = 'fuukei-audio-v1';
 
 const LAST_KEY = 'fuukei.last.v1';
 const LAST_FIELDS = ['id', 'src', 'title', 'author', 'license', 'licenseUrl', 'sourceUrl', 'provider', 'queryLabel'];

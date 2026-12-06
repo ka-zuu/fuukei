@@ -158,7 +158,15 @@ function renderSounds() {
       renderSounds();
     }, settings.audio.enabled.includes(s.id)))
   );
+  syncSoundLoading();
   renderSoundMixer();
+}
+
+function syncSoundLoading() {
+  const loadingSet = new Set(audio.loading);
+  $('sounds').querySelectorAll('.chip').forEach((btn) => {
+    btn.setAttribute('aria-busy', String(loadingSet.has(btn.dataset.value)));
+  });
 }
 
 /** 有効な環境音だけ、個別音量スライダーの行を並べる。 */
@@ -283,6 +291,7 @@ function armAudioUnlock() {
 }
 
 function onAudioState({ blocked }) {
+  syncSoundLoading();
   if (blocked && settings.audio.enabled.length && !settings.audio.muted) {
     status('ブラウザが音声をブロックしています。画面を一度操作してください。', 'error');
   }
@@ -598,7 +607,7 @@ function toggleClock() {
 
 async function updateCacheNote() {
   const used = await usage();
-  const base = '画像は Service Worker が上限つきでキャッシュします。';
+  const base = '画像と使用した環境音は Service Worker がキャッシュします。';
   $('cache-note').textContent = used === null
     ? base
     : `${base}現在の使用量: 約 ${(used / 1024 / 1024).toFixed(1)} MB`;

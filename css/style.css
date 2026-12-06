@@ -289,6 +289,14 @@ body.idle #vignette { opacity: .35; }
   color: var(--accent-ink);
   font-weight: 600;
 }
+.chip[aria-busy="true"] {
+  opacity: .72;
+  animation: chip-pulse 1.1s ease-in-out infinite;
+}
+@keyframes chip-pulse {
+  0%, 100% { opacity: .55; }
+  50% { opacity: .95; }
+}
 
 .field { display: block; margin-bottom: 12px; font-size: .84rem; color: var(--muted); }
 .field > span { display: block; margin-bottom: 6px; }
@@ -336,7 +344,7 @@ body.idle #vignette { opacity: .35; }
 .sound-mixer { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 14px; }
 .mixer-row {
   display: grid;
-  grid-template-columns: 5.5rem 1fr;
+  grid-template-columns: 7rem 1fr;
   align-items: center;
   gap: 10px;
   font-size: .8rem;
